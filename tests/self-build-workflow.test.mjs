@@ -27,7 +27,7 @@ import { directoryIdentity } from '../packages/target-helper/filesystem.ts';
 // GitHub and Codex wire responses are controlled peers, not live qualification.
 async function setup(t, { losePrReply = false, loseStartReply = false, supported = true, nativeReports = false, losePushReply = false,
   prepareFailure = false, loseReadyReply = false, modelProfile, modelCatalog, useExistingCheckout = false, loseCheckoutReply = false,
-  issue, originalName = null, loseNameReply = false, loseBranchReply = false } = {}) {
+  issue, originalName = null, loseNameReply = false, loseBranchReply = false, bridgeFactory = createCodexBridge } = {}) {
   // The in-process helper and coordinator must share the fixture's clock;
   // otherwise its fixed one-day request expires with the real calendar.
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-23T12:00:00.000Z') });
@@ -105,7 +105,8 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
   f.store.advanceWorkflows(f.dependencies.host); assert.equal(f.store.operations(run.id).length, 2);
   const op = f.store.operations(run.id)[1].request, state = { starts: 0, turns: 0, latest: { id: 'initial', status: 'completed' }, report: null, creates: 0, pr: null, loss: losePrReply, startLoss: loseStartReply,
     pushes: 0, credentialReads: 0, pushLoss: losePushReply, prepareFailure, headConflict: false, readyLoss: loseReadyReply, readies: 0, changeTurnOnBundle: false,
-    greenSha: null, checkoutPrepares: 0, checkoutInspections: 0, name: originalName, branchCreates: 0 };
+    greenSha: null, checkoutPrepares: 0, checkoutInspections: 0, name: originalName, branchCreates: 0,
+    historyMode: 'legacy', threadStatus: null };
   const remote = join(source.root, 'published.git'); runGit(source.root, ['-c', 'protocol.file.allow=always', 'clone', '--bare', '--no-hardlinks', source.repository, remote]);
   runGit(remote, ['update-ref', 'refs/heads/main', source.operation.source.sha]);
   const branchSha = () => runGit(remote, ['rev-parse', `refs/heads/${workspace.branch}`]);
@@ -135,7 +136,8 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
         model, supportedReasoningEfforts: reasoning.map(reasoningEffort => ({ reasoningEffort })),
       })), nextCursor: null };
       if (method === 'thread/start') { state.starts++; return { thread: { id: 'original-session', cwd, historyMode: 'legacy' } }; }
-      if (method === 'thread/read' || method === 'thread/resume') return { thread: { id: 'original-session', cwd, source: 'cli', historyMode: 'legacy', name: state.name, status: { type: state.latest?.status === 'inProgress' ? 'active' : 'idle' } } };
+      if (method === 'thread/read' || method === 'thread/resume') return { thread: { id: 'original-session', cwd, source: 'cli',
+        historyMode: state.historyMode, name: state.name, status: { type: state.threadStatus ?? (state.latest?.status === 'inProgress' ? 'active' : 'idle') } } };
       if (method === 'thread/name/set') {
         state.name = params.name;
         if (loseNameReply) throw Error('outcome_unknown');
@@ -145,7 +147,7 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
       if (method === 'turn/start') { state.turns++; state.latest = { id: 'initial', status: 'completed' }; return { turn: state.latest }; }
       throw Error('unexpected_native_method');
     } };
-    const nativeBridge = createCodexBridge({ schemaVersion: '1.0', socket: join(f.root, 'native-bridge.sock'), backendSocket: '/unused', backendVersion: options.agent.backendVersion,
+    const nativeBridge = bridgeFactory({ schemaVersion: '1.0', socket: join(f.root, 'native-bridge.sock'), backendSocket: '/unused', backendVersion: options.agent.backendVersion,
       sourceRoot: options.sourceRoot, helperUid: process.getuid(), stateDirectory: f.root, reportDirectory: f.root, installationId: 'installation-a',
       ...(useExistingCheckout ? { existingCheckout: { path: cwd, repository: source.operation.source.repository, baseBranch: 'main',
         checkout: directoryIdentity(cwd), gitDirectory: directoryIdentity(join(cwd, '.git')) } } : {}) }, nativeRpc);
@@ -246,7 +248,7 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
       state.latest.status = 'completed';
     }
   }
-  return { ...f, run, op, state, cwd, profile: options, tick, commit, action: active.action, provider, observer: active.observer, branchSha, nativeCalls, restart, changeDefaultWorkflow, mergeDefaultWorkflow };
+  return { ...f, run, op, state, cwd, profile: options, bridge, tick, commit, action: active.action, provider, observer: active.observer, branchSha, nativeCalls, restart, changeDefaultWorkflow, mergeDefaultWorkflow };
 }
 
 test('coordinator release closes a previously blocked PR observation and releases a slot', async t => {
@@ -255,7 +257,8 @@ test('coordinator release closes a previously blocked PR observation and release
   const { reconcileManagedPullRequests } = await load('packages/operations/runtime.ts');
   const { GitHubRest } = await load('packages/operations/github.ts');
   const { CleanupStore } = await load('packages/storage-sqlite/cleanup.ts');
-  const f = await setup(t);
+  const { createCodexBridge: bridgeFactory } = await load('packages/operations/bridge.ts');
+  const f = await setup(t, { nativeReports: true, bridgeFactory });
   for (let i = 0; i < 8 && !f.state.turns; i++) await f.tick();
   f.commit('merged.txt');
   await f.tick(); await f.tick();
@@ -275,7 +278,8 @@ test('coordinator release closes a previously blocked PR observation and release
   const mergeSha = 'a'.repeat(40), baseSha = 'b'.repeat(40);
   const pr = { ...f.state.pr, state: 'closed', merged: true, merge_commit_sha: mergeSha, merged_at: f.now() };
   const calls = [];
-  let contains = false, idle = false, projectionAttempts = 0;
+  const firstObservationCall = f.nativeCalls.length;
+  let contains = false, projectionAttempts = 0;
   const rest = new GitHubRest(async reference => { assert.equal(reference, 'secret:repository'); return 'fixture'; },
     'secret:repository', async (url, init) => {
       assert.equal(init.method, 'GET', 'merge observation cannot repeat GitHub writes');
@@ -291,11 +295,10 @@ test('coordinator release closes a previously blocked PR observation and release
   const store = new CleanupStore(f.root, { clock: { now: f.now }, localWorkspaceRoots: [f.profile.sourceRoot] });
   t.after(() => store.close());
   const reconcile = () => reconcileManagedPullRequests(store, f.profile, rest, { async call(request) {
-    assert.equal(request.method, 'cleanup-observe');
+    assert.equal(request.method, 'merge-observe');
     assert.equal(request.binding.path, f.cwd);
     assert.equal(request.sessionId, 'original-session');
-    return { state: idle ? 'idle' : 'active', runId: request.binding.runId, workspaceId: request.binding.workspaceId,
-      sessionId: request.sessionId, path: request.binding.path };
+    return f.bridge.call(request);
   } }, async runId => { assert.equal(runId, f.run.id); projectionAttempts++; throw Error('provider_unavailable'); });
 
   assert.equal(store.delivery(delivery).state, 'blocked');
@@ -303,13 +306,18 @@ test('coordinator release closes a previously blocked PR observation and release
   assert.equal(store.workflowDiagnostic(f.run.id), 'merge_not_observed_on_base');
   assert.equal(store.schedulingStatus(f.run.id).reserved, true);
 
-  contains = true; f.advance();
+  contains = true; f.state.threadStatus = 'active'; f.advance();
   await reconcile();
   assert.equal(store.workflowDiagnostic(f.run.id), 'stale_revision');
   assert.equal(store.get('operation', operationId).state, 'outcome_unknown');
   assert.equal(store.schedulingStatus(f.run.id).reserved, true);
 
-  idle = true; f.advance();
+  f.state.threadStatus = 'notLoaded'; f.state.historyMode = 'paginated'; f.state.latest.status = 'inProgress'; f.advance();
+  await reconcile();
+  assert.equal(store.workflowDiagnostic(f.run.id), 'stale_revision');
+  assert.equal(store.schedulingStatus(f.run.id).reserved, true);
+
+  f.state.latest.status = 'completed'; f.advance();
   await reconcile();
   assert.equal(store.get('operation', operationId).state, 'succeeded');
   assert.equal(store.delivery(delivery).state, 'done');
@@ -328,6 +336,7 @@ test('coordinator release closes a previously blocked PR observation and release
   assert.equal(projectionAttempts, 2);
   assert.equal(calls.length, reads, 'a completed run needs only its progress projection retried');
   assert.equal(store.executionHistory(operationId).filter(x => x.kind === 'observation' && x.payload.result.status === 'succeeded').length, 1);
+  assert(f.nativeCalls.slice(firstObservationCall).every(x => ['thread/read', 'thread/turns/list'].includes(x.method)));
   await assert.rejects(rest.request('GET', `/repos/example/source/compare/${mergeSha}...${baseSha}`), /invalid_configuration/);
   await assert.rejects(rest.compareCommits('example/..', mergeSha, baseSha), /invalid_configuration/);
   await assert.rejects(rest.compareCommits('example/source', 'main', baseSha), /invalid_configuration/);

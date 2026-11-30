@@ -53,7 +53,7 @@ async function observeMerge(store: WorkflowStore, pull: ManagedPullRequest, prof
   if (!await contains(mergeSha, baseSha)) throw Error('merge_not_observed_on_base');
 
   const path = join(profile.sourceRoot, receipt.locator, 'source');
-  const observed = await bridge.call({ schemaVersion: '1.0', method: 'cleanup-observe', sessionId: session.sessionId,
+  const observed = await bridge.call({ schemaVersion: '1.0', method: 'merge-observe', sessionId: session.sessionId,
     binding: { runId: run.id, workspaceId: workspace.id, path, receiptDigest: digest(receipt),
       ...(session.path === path ? {} : { workingPath: session.path }) } });
   if (observed.state !== 'idle' || observed.sessionId !== session.sessionId || observed.runId !== run.id ||
