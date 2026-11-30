@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { workspaceFixture } from './helpers/workspace-fixture.mjs';
 import { githubFixture, localAuthority, context } from './helpers/github-fixture.mjs';
@@ -245,8 +246,93 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
       state.latest.status = 'completed';
     }
   }
-  return { ...f, run, op, state, cwd, tick, commit, action: active.action, provider, observer: active.observer, branchSha, nativeCalls, restart, changeDefaultWorkflow, mergeDefaultWorkflow };
+  return { ...f, run, op, state, cwd, profile: options, tick, commit, action: active.action, provider, observer: active.observer, branchSha, nativeCalls, restart, changeDefaultWorkflow, mergeDefaultWorkflow };
 }
+
+test('coordinator release closes a previously blocked PR observation and releases a slot', async t => {
+  const release = process.env.LABSTRIDE_TEST_RELEASE;
+  const load = path => import(release ? pathToFileURL(resolve(release, path)).href : new URL('../' + path, import.meta.url).href);
+  const { reconcileManagedPullRequests } = await load('packages/operations/runtime.ts');
+  const { GitHubRest } = await load('packages/operations/github.ts');
+  const { CleanupStore } = await load('packages/storage-sqlite/cleanup.ts');
+  const f = await setup(t);
+  for (let i = 0; i < 8 && !f.state.turns; i++) await f.tick();
+  f.commit('merged.txt');
+  await f.tick(); await f.tick();
+  assert.equal(f.state.pr.draft, false, f.store.workflowDiagnostic(f.run.id));
+  assert.equal(f.store.schedulingStatus(f.run.id).reserved, true);
+  const operationId = f.op.operationId, delivery = `operation:${operationId}`;
+  f.store.markUnknown(operationId);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    f.store.retryRead(delivery, { maxAttempts: 5, baseMs: 1000, capMs: 30000 }, 0);
+    f.advance(30000);
+  }
+  f.advance(86400001);
+  f.store.refreshAutomation(f.run.id);
+  assert.equal(f.store.controlStatus(f.run.id).budgetHold, 'unattended_timeout');
+  f.close();
+
+  const mergeSha = 'a'.repeat(40), baseSha = 'b'.repeat(40);
+  const pr = { ...f.state.pr, state: 'closed', merged: true, merge_commit_sha: mergeSha, merged_at: f.now() };
+  const calls = [];
+  let contains = false, idle = false, projectionAttempts = 0;
+  const rest = new GitHubRest(async reference => { assert.equal(reference, 'secret:repository'); return 'fixture'; },
+    'secret:repository', async (url, init) => {
+      assert.equal(init.method, 'GET', 'merge observation cannot repeat GitHub writes');
+      const path = new URL(url).pathname;
+      calls.push(path);
+      if (path.endsWith('/pulls/42')) return Response.json(pr);
+      if (path.endsWith('/git/ref/heads/main')) return Response.json({ ref: 'refs/heads/main', object: { sha: baseSha, type: 'commit' } });
+      assert.equal(path, `/repos/example/source/compare/${mergeSha}...${baseSha}`);
+      assert.equal(new URL(url).search, '?per_page=1&page=2');
+      return Response.json({ status: contains ? 'ahead' : 'diverged', ahead_by: 2, behind_by: contains ? 0 : 1,
+        base_commit: { sha: mergeSha }, merge_base_commit: { sha: contains ? mergeSha : baseSha } });
+    });
+  const store = new CleanupStore(f.root, { clock: { now: f.now }, localWorkspaceRoots: [f.profile.sourceRoot] });
+  t.after(() => store.close());
+  const reconcile = () => reconcileManagedPullRequests(store, f.profile, rest, { async call(request) {
+    assert.equal(request.method, 'cleanup-observe');
+    assert.equal(request.binding.path, f.cwd);
+    assert.equal(request.sessionId, 'original-session');
+    return { state: idle ? 'idle' : 'active', runId: request.binding.runId, workspaceId: request.binding.workspaceId,
+      sessionId: request.sessionId, path: request.binding.path };
+  } }, async runId => { assert.equal(runId, f.run.id); projectionAttempts++; throw Error('provider_unavailable'); });
+
+  assert.equal(store.delivery(delivery).state, 'blocked');
+  await reconcile();
+  assert.equal(store.workflowDiagnostic(f.run.id), 'merge_not_observed_on_base');
+  assert.equal(store.schedulingStatus(f.run.id).reserved, true);
+
+  contains = true; f.advance();
+  await reconcile();
+  assert.equal(store.workflowDiagnostic(f.run.id), 'stale_revision');
+  assert.equal(store.get('operation', operationId).state, 'outcome_unknown');
+  assert.equal(store.schedulingStatus(f.run.id).reserved, true);
+
+  idle = true; f.advance();
+  await reconcile();
+  assert.equal(store.get('operation', operationId).state, 'succeeded');
+  assert.equal(store.delivery(delivery).state, 'done');
+  const scheduling = store.schedulingStatus(f.run.id);
+  assert.equal(store.get('run', f.run.id).state, 'completed');
+  assert.equal(store.workflowDiagnostic(f.run.id), null);
+  assert.equal(scheduling.reserved, false);
+  assert.equal(scheduling.usage.activeRuns, 0);
+  assert.equal(scheduling.usage.development, 0);
+  assert.equal(projectionAttempts, 1);
+  assert.equal(f.state.pushes, 1);
+  assert.equal(f.state.creates, 1);
+
+  const reads = calls.length;
+  f.advance(); await reconcile();
+  assert.equal(projectionAttempts, 2);
+  assert.equal(calls.length, reads, 'a completed run needs only its progress projection retried');
+  assert.equal(store.executionHistory(operationId).filter(x => x.kind === 'observation' && x.payload.result.status === 'succeeded').length, 1);
+  await assert.rejects(rest.request('GET', `/repos/example/source/compare/${mergeSha}...${baseSha}`), /invalid_configuration/);
+  await assert.rejects(rest.compareCommits('example/..', mergeSha, baseSha), /invalid_configuration/);
+  await assert.rejects(rest.compareCommits('example/source', 'main', baseSha), /invalid_configuration/);
+  assert.equal(calls.length, reads);
+});
 
 const modelProfile = JSON.parse(readFileSync(new URL('../examples/operational-installation.json', import.meta.url)));
 for (const { selection, model } of [

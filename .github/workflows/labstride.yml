@@ -26,6 +26,10 @@ jobs:
       - run: python -m pip install -r requirements-docs.txt
       - run: npm run check:types
       - run: npm test
+      - run: |
+          python scripts/package_local.py "$RUNNER_TEMP/labstride-verify"
+          export LABSTRIDE_TEST_RELEASE="$RUNNER_TEMP/labstride-verify/files"
+          "$LABSTRIDE_TEST_RELEASE/bin/node" --test --test-name-pattern='coordinator release closes' tests/self-build-workflow.test.mjs
       - run: python scripts/render_docs.py --check
       - run: python scripts/validate_docs.py
       - run: python -m unittest discover -s tests -p 'test_*.py'

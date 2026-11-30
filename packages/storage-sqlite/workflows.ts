@@ -10,7 +10,7 @@ import type { CompiledConfiguration } from '../configuration/compiler.ts';
 import type { HostProfile } from '../extensions/loader.ts';
 import type { RuleObservation } from '../configuration/rules.ts';
 import type { BoundStep } from '../configuration/bindings.ts';
-import type { StartPlan } from '../core/execution.ts';
+import type { BoundResult, StartPlan } from '../core/execution.ts';
 import { bindWorkflow } from '../configuration/bindings.ts';
 import { digest, requestDigest, canonical } from './execution.ts';
 import { prepareWorkspaceStart } from '../connector-ssh/workspaces.ts';
@@ -20,6 +20,7 @@ import type { Policy, LocalPolicyAuthority } from '../core/policy.ts';
 import type { ManagedSessionStartV1 } from '../../contracts/generated/managed-session-start.ts';
 
 const audit: AuditContext = { actorId: 'coordinator', reason: 'Advance original configured workflow', evidenceRefs: ['workflow:durable'] };
+export interface ManagedPullRequest { runId: string; number: number; sha: string }
 export function workspaceStart(compiled: CompiledConfiguration, steps: BoundStep[], observation: RuleObservation): StartPlan {
   const config = compiled.snapshot.configuration, step = steps[0];
   if (step.actionId !== 'labstride.workspace-create' || typeof step.inputs.target !== 'string') throw new LifecycleError('unsupported_capability');
@@ -91,6 +92,9 @@ export class WorkflowStore extends WorkflowBrokerStore {
   }
   hasManagedEffect(operationId: string, name: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM managed_effects WHERE operation_id=? AND name=?').get(operationId, name);
+  }
+  hasUnconfirmedManagedEffects(operationId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM managed_effects WHERE operation_id=? AND response IS NULL').get(operationId);
   }
   activateOperationalProfile(compiled: CompiledConfiguration, policy: Policy, authority: LocalPolicyAuthority, context: AuditContext): void {
     this.assertOperator(authority);
@@ -188,8 +192,10 @@ export class WorkflowStore extends WorkflowBrokerStore {
     if (old && old.number !== number) throw new LifecycleError('identity_conflict');
     this.db.prepare('INSERT INTO managed_pull_requests VALUES (?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET sha=excluded.sha').run(runId, number, sha, this.clock.now());
   }
-  pullRequests(): { runId: string; number: number; sha: string }[] {
-    return this.db.prepare('SELECT * FROM managed_pull_requests WHERE next_at<=? LIMIT 32').all(this.clock.now())
+  pullRequests(): ManagedPullRequest[] {
+    return this.db.prepare(`SELECT p.* FROM managed_pull_requests p JOIN runs r ON r.id=p.run_id
+      WHERE r.state IN ('active','completed') AND p.next_at<=?
+      ORDER BY r.state='active' DESC,p.next_at LIMIT 32`).all(this.clock.now())
       .map(row => ({ runId: String(row.run_id), number: Number(row.number), sha: String(row.sha) }));
   }
   deferPullRequest(runId: string): void { this.db.prepare('UPDATE managed_pull_requests SET next_at=? WHERE run_id=?').run(new Date(Date.parse(this.clock.now()) + 60000).toISOString(), runId); }
@@ -200,6 +206,40 @@ export class WorkflowStore extends WorkflowBrokerStore {
   managedRunComplete(runId: string): void {
     const run = this.get('run', runId);
     if (run.state === 'active') this.commit([{ expectedRevision: run.revision, record: { ...run, state: 'completed', revision: run.revision + 1, updatedAt: this.clock.now() } }], audit);
+  }
+  managedMergeAllowed(runId: string): boolean {
+    const control = this.controlStatus(runId);
+    return control.phase === 'active' && !control.operatorPaused && !control.cancelRequested && !control.humanHold &&
+      !this.recoveryStatus().paused;
+  }
+  completeManagedPullRequest(pull: ManagedPullRequest, runRevision: number, operationRevision: number,
+    reportDigest: string, epoch: number, result: BoundResult): void {
+    this.transaction(() => {
+      const run = this.get('run', pull.runId), operation = this.get('operation', result.operationId);
+      if (run.revision !== runRevision || operation.revision !== operationRevision || epoch !== this.recoveryEpoch() ||
+          !this.managedMergeAllowed(run.id) || digest(this.managedReport(run.id)) !== reportDigest)
+        throw new LifecycleError('stale_revision');
+      const registered = this.registeredPullRequest(run.id), session = this.managedSession(run.id);
+      if (operation.runId !== run.id || operation.id !== session?.operationId || operation.request.actionId !== 'labstride.self-build' ||
+          operation.effectBoundary !== 'crossed' || registered?.number !== pull.number || registered.sha !== pull.sha ||
+          result.result.status !== 'succeeded' || result.requestDigest !== operation.request.requestDigest ||
+          this.hasUnconfirmedManagedEffects(operation.id))
+        throw new LifecycleError('identity_conflict');
+      const entry = this.db.prepare('SELECT payload FROM rule_evaluations WHERE run_id=?').get(run.id);
+      const workflow = entry && this.runConfiguration(run.id)?.configuration.workflows[JSON.parse(String(entry.payload)).workflow];
+      const steps = this.db.prepare('SELECT operation_id FROM workflow_steps WHERE run_id=? ORDER BY position').all(run.id);
+      if (!workflow?.length || !steps.some(step => step.operation_id === operation.id)) throw new LifecycleError('identity_conflict');
+      if (operation.state !== 'succeeded') {
+        if (operation.state === 'running') this.markUnknown(operation.id);
+        const revision = this.get('operation', operation.id).revision;
+        if (!this.acceptResult(result, null, revision, [], epoch)) throw new LifecycleError('receipt_conflict');
+      }
+      if (workflow.length === steps.length && steps.at(-1)?.operation_id === operation.id) {
+        this.commit([{ expectedRevision: run.revision, record: { ...run, state: 'completed', revision: run.revision + 1, updatedAt: this.clock.now() } }],
+          { ...audit, reason: 'Observed the registered pull request merge', evidenceRefs: result.result.evidenceRefs });
+      }
+      this.clearWorkflowDiagnostic(run.id);
+    });
   }
   summaryDue(runId: string): boolean {
     const row = this.db.prepare('SELECT next_at FROM managed_summaries WHERE run_id=?').get(runId);

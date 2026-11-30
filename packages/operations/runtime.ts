@@ -19,6 +19,9 @@ import { GitHubWorkflowProvider } from '../provider-github/workflows.ts';
 import { GitHubMergeProvider } from '../provider-github/merges.ts';
 import { readStatus } from './inspection.ts';
 import { assertNoMaintenance } from '../storage-sqlite/maintenance.ts';
+import { reconcileManagedPullRequests } from './managed-merge.ts';
+
+export { reconcileManagedPullRequests } from './managed-merge.ts';
 
 export { loadInstallation, installationShape, installationDependencies, verifyRootMapping } from './installation.ts';
 import { isPublic, installationHost } from './installation.ts';
@@ -79,28 +82,23 @@ export async function openOperationalRuntime(spec: Installation, options: Parame
     dependencies: { policyAuthority: authority, localWorkspaceRoots: isPublic(spec) ? [] : [spec.sourceRoot] } });
   try { await execution.ready; } catch (error) { await execution.close(); throw error; }
   const store = execution.store;
+  const mergeBridge = isPublic(spec) ? null : new BridgeClient(spec.agent.bridgeSocket);
   return { ...execution, authority,
     async tick() {
       if (mode === 'normal') store.advanceWorkflows(installationHost(spec));
       await execution.tick(); await execution.drain();
+      if (mode === 'normal' && mergeBridge && !isPublic(spec)) {
+        await reconcileManagedPullRequests(store, spec, checked.rest, mergeBridge, async runId => {
+          const config = store.runConfiguration(runId);
+          if (!config) return;
+          const run = store.get('run', runId), issue = store.get('request', run.requestId).issueId;
+          const item = await checked.adapter.withConfiguration(config.configuration).item(issue);
+          if (item) store.enqueueGitHubProgress(runId, 'self-build.merged', item);
+        });
+      }
       if (mode === 'normal') for (const run of store.runs()) {
         try { await publishRunSummary(store, run.id, checked.rest, checked.client); }
         catch { store.summaryError(run.id, 'summary_observation_failed'); }
-      }
-      if (isPublic(spec)) return;
-      for (const pr of store.pullRequests()) {
-        store.deferPullRequest(pr.runId);
-        try {
-          const run = store.get('run', pr.runId), config = store.runConfiguration(run.id)!;
-          const source = store.operations(run.id)[0].request.source;
-          const current = await checked.rest.request('GET', `/repos/${source.repository}/pulls/${pr.number}`);
-          if (current.head?.sha !== pr.sha) { store.workflowError(run.id, 'pull_request_changed'); continue; }
-          if (current.merged && config) {
-            const issue = store.get('request', run.requestId).issueId, item = await checked.adapter.withConfiguration(config.configuration).item(issue);
-            if (item) store.enqueueGitHubProgress(run.id, 'self-build.merged', item);
-            store.managedRunComplete(run.id);
-          }
-        } catch { store.workflowError(pr.runId, 'pull_request_observation_failed'); }
       }
     },
   };
