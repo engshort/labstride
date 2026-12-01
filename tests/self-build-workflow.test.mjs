@@ -27,7 +27,8 @@ import { directoryIdentity } from '../packages/target-helper/filesystem.ts';
 // GitHub and Codex wire responses are controlled peers, not live qualification.
 async function setup(t, { losePrReply = false, loseStartReply = false, supported = true, nativeReports = false, losePushReply = false,
   prepareFailure = false, loseReadyReply = false, modelProfile, modelCatalog, useExistingCheckout = false, loseCheckoutReply = false,
-  issue, originalName = null, loseNameReply = false, loseBranchReply = false, bridgeFactory = createCodexBridge } = {}) {
+  issue, originalName = null, loseNameReply = false, loseBranchReply = false, bridgeFactory = createCodexBridge,
+  initialReply = 'normal' } = {}) {
   // The in-process helper and coordinator must share the fixture's clock;
   // otherwise its fixed one-day request expires with the real calendar.
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-10-23T12:00:00.000Z') });
@@ -106,7 +107,7 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
   const op = f.store.operations(run.id)[1].request, state = { starts: 0, turns: 0, latest: { id: 'initial', status: 'completed' }, report: null, creates: 0, pr: null, loss: losePrReply, startLoss: loseStartReply,
     pushes: 0, credentialReads: 0, pushLoss: losePushReply, prepareFailure, headConflict: false, readyLoss: loseReadyReply, readies: 0, changeTurnOnBundle: false,
     greenSha: null, checkoutPrepares: 0, checkoutInspections: 0, name: originalName, branchCreates: 0,
-    historyMode: 'legacy', threadStatus: null };
+    historyMode: 'legacy', threadStatus: null, missingSession: false };
   const remote = join(source.root, 'published.git'); runGit(source.root, ['-c', 'protocol.file.allow=always', 'clone', '--bare', '--no-hardlinks', source.repository, remote]);
   runGit(remote, ['update-ref', 'refs/heads/main', source.operation.source.sha]);
   const branchSha = () => runGit(remote, ['rev-parse', `refs/heads/${workspace.branch}`]);
@@ -124,7 +125,7 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
     }
     throw Error('unexpected_bridge_request');
   } };
-  let nativeRpc;
+  let nativeRpc, restartBridge;
   const acknowledgements = [];
   const nativeCalls = [];
   if (nativeReports) {
@@ -136,6 +137,8 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
         model, supportedReasoningEfforts: reasoning.map(reasoningEffort => ({ reasoningEffort })),
       })), nextCursor: null };
       if (method === 'thread/start') { state.starts++; return { thread: { id: 'original-session', cwd, historyMode: 'legacy' } }; }
+      if (state.missingSession && ['thread/read', 'thread/turns/list'].includes(method))
+        throw Object.assign(Error('thread_unavailable'), { rpcError: { code: -32600, message: 'thread not loaded: original-session' } });
       if (method === 'thread/read' || method === 'thread/resume') return { thread: { id: 'original-session', cwd, source: 'cli',
         historyMode: state.historyMode, name: state.name, status: { type: state.threadStatus ?? (state.latest?.status === 'inProgress' ? 'active' : 'idle') } } };
       if (method === 'thread/name/set') {
@@ -144,15 +147,23 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
         return {};
       }
       if (method === 'thread/turns/list') return { data: state.latest ? [{ ...state.latest, ...(params.itemsView === 'full' ? { itemsView: 'full', items: [] } : {}) }] : [] };
-      if (method === 'turn/start') { state.turns++; state.latest = { id: 'initial', status: 'completed' }; return { turn: state.latest }; }
+      if (method === 'turn/start') {
+        state.turns++;
+        if (initialReply === 'native-loss') { state.missingSession = true; throw Error('outcome_unknown'); }
+        state.latest = { id: 'initial', status: 'completed' };
+        return { turn: state.latest };
+      }
       throw Error('unexpected_native_method');
     } };
-    const nativeBridge = bridgeFactory({ schemaVersion: '1.0', socket: join(f.root, 'native-bridge.sock'), backendSocket: '/unused', backendVersion: options.agent.backendVersion,
+    const makeBridge = () => bridgeFactory({ schemaVersion: '1.0', socket: join(f.root, 'native-bridge.sock'), backendSocket: '/unused', backendVersion: options.agent.backendVersion,
       sourceRoot: options.sourceRoot, helperUid: process.getuid(), stateDirectory: f.root, reportDirectory: f.root, installationId: 'installation-a',
       ...(useExistingCheckout ? { existingCheckout: { path: cwd, repository: source.operation.source.repository, baseBranch: 'main',
         checkout: directoryIdentity(cwd), gitDirectory: directoryIdentity(join(cwd, '.git')) } } : {}) }, nativeRpc);
+    let nativeBridge = makeBridge();
+    restartBridge = () => { nativeBridge.close(); nativeBridge = makeBridge(); };
     bridge = { async call(request) {
       const response = await nativeBridge.call(request);
+      if (request.method === 'turn' && initialReply === 'bridge-loss') throw Error('outcome_unknown');
       if (request.method === 'checkout-prepare' && ++state.checkoutPrepares === 1 && loseCheckoutReply) throw Error('outcome_unknown');
       if (request.method === 'checkout-inspect') state.checkoutInspections++;
       return response;
@@ -236,11 +247,11 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
     git(['-c', 'protocol.file.allow=always', 'fetch', remote, 'main']);
     git(['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'merge', '--no-ff', '--signoff', '--no-edit', 'FETCH_HEAD']);
   }
-  function commit(file, message = 'Implement issue') {
+  function commit(file, message = 'Implement issue', status = 'ready') {
     writeFileSync(join(cwd, file), 'implemented\n'); git(['add', file]);
     git(['-c','user.name=Test','-c','user.email=test@example.test','commit','--signoff','-m',message]);
     state.latest = { id: 'human-' + file.replaceAll('.', '-'), status: 'completed' };
-    state.report = { schemaVersion: '1.0', runId: run.id, sessionId: 'original-session', turnId: state.latest.id, commitSha: git(['rev-parse','HEAD']), status: 'ready', summary: 'Actual commit', prTitle: message, prBody: 'Verified tests', issueComplete: true };
+    state.report = { schemaVersion: '1.0', runId: run.id, sessionId: 'original-session', turnId: state.latest.id, commitSha: git(['rev-parse','HEAD']), status, summary: 'Actual commit', prTitle: message, prBody: 'Verified tests', issueComplete: status === 'ready' };
     if (nativeReports) {
       state.latest.status = 'inProgress';
       nativeRpc.onNotification({ id: 73, method: 'item/tool/call', params: { threadId: 'original-session', turnId: state.latest.id, callId: 'report-' + file, tool: 'labstride_report', arguments: state.report } });
@@ -248,12 +259,110 @@ async function setup(t, { losePrReply = false, loseStartReply = false, supported
       state.latest.status = 'completed';
     }
   }
-  return { ...f, run, op, state, cwd, profile: options, bridge, tick, commit, action: active.action, provider, observer: active.observer, branchSha, nativeCalls, restart, changeDefaultWorkflow, mergeDefaultWorkflow };
+  return { ...f, run, op, state, cwd, profile: options, bridge, tick, commit, action: active.action, provider, observer: active.observer, branchSha, nativeCalls, restart, restartBridge, changeDefaultWorkflow, mergeDefaultWorkflow };
 }
 
-test('coordinator release closes a previously blocked PR observation and releases a slot', async t => {
+function loadCoordinatorFile(path) {
   const release = process.env.LABSTRIDE_TEST_RELEASE;
-  const load = path => import(release ? pathToFileURL(resolve(release, path)).href : new URL('../' + path, import.meta.url).href);
+  return import(release ? pathToFileURL(resolve(release, path)).href : new URL('../' + path, import.meta.url).href);
+}
+
+async function setupManagedRecovery(t, initialReply) {
+  const { reconcileManagedSessions } = await loadCoordinatorFile('packages/operations/runtime.ts');
+  const { CleanupStore } = await loadCoordinatorFile('packages/storage-sqlite/cleanup.ts');
+  const { createCodexBridge: bridgeFactory } = await loadCoordinatorFile('packages/operations/bridge.ts');
+  const f = await setup(t, { nativeReports: true, bridgeFactory, initialReply });
+  for (let i = 0; i < 8 && !f.state.turns; i++) await f.tick();
+  assert.equal(f.state.turns, 1);
+  const operationId = f.op.operationId, delivery = `operation:${operationId}`;
+  return { ...f, operationId, delivery, recovery() {
+    f.close();
+    f.restartBridge();
+    const store = new CleanupStore(f.root, { clock: { now: f.now }, localWorkspaceRoots: [f.profile.sourceRoot] });
+    t.after(() => store.close());
+    const calls = f.nativeCalls.length;
+    return { store, async observe() {
+      f.advance();
+      await reconcileManagedSessions(store, f.profile.sourceRoot, f.bridge);
+      assert(f.nativeCalls.slice(calls).every(x => ['thread/read', 'thread/turns/list', 'initialize'].includes(x.method)));
+    } };
+  } };
+}
+
+function assertManagedWait(f, store, reason) {
+  assert.equal(store.get('run', f.run.id).state, 'waiting_human');
+  assert.equal(store.controlStatus(f.run.id).queueReason, reason);
+  const scheduling = store.schedulingStatus(f.run.id);
+  assert.equal(scheduling.reserved, false);
+  assert.equal(scheduling.usage.activeRuns, 0);
+  assert.equal(scheduling.usage.development, 0);
+  assert.deepEqual(scheduling.activeOperations, [f.operationId]);
+  assert.equal(store.managedSession(f.run.id).sessionId, 'original-session');
+  assert.equal(store.delivery(f.delivery).state, 'blocked');
+  assert.equal(f.state.turns, 1);
+}
+
+test('coordinator release parks an idle paginated session with a blocked report and resumes after a ready report', async t => {
+  const f = await setupManagedRecovery(t);
+  f.commit('blocked.txt', 'Await input', 'blocked');
+  await f.tick();
+  assert.equal(f.store.managedReport(f.run.id)?.status, 'blocked');
+  assert.equal(f.store.schedulingStatus(f.run.id).reserved, true);
+  f.store.markUnknown(f.operationId);
+  f.store.retryRead(f.delivery, { maxAttempts: 1, baseMs: 1000, capMs: 30000 }, 0);
+  assert.equal(f.store.delivery(f.delivery).state, 'blocked');
+  f.state.threadStatus = 'notLoaded';
+  f.state.historyMode = 'paginated';
+  const { store, observe } = f.recovery();
+  await observe();
+  assertManagedWait(f, store, 'agent_report_blocked');
+  assert.equal(store.managedReport(f.run.id).turnId, 'human-blocked-txt');
+  await observe();
+  assertManagedWait(f, store, 'agent_report_blocked');
+
+  f.commit('ready.txt', 'Resolved blocker');
+  await observe();
+  assert.equal(store.get('run', f.run.id).state, 'active');
+  assert.equal(store.schedulingStatus(f.run.id).reserved, true);
+  assert.equal(store.schedulingStatus(f.run.id).usage.development, 1);
+  assert.equal(store.managedReport(f.run.id).turnId, 'human-ready-txt');
+  assert.equal(store.delivery(f.delivery).state, 'reconcile');
+  assert.equal(f.state.turns, 1);
+  assert.equal(f.state.creates, 0);
+
+  f.restart();
+  await f.tick();
+  assert.equal(f.state.pr?.number, 42);
+  assert.equal(f.state.turns, 1);
+});
+
+test('coordinator release parks an unavailable initial turn without replaying its durable intent', async t => {
+  const f = await setupManagedRecovery(t, 'native-loss');
+  assert.equal(f.store.readManagedEffect(f.operationId, 'initial-turn'), null);
+  assert.equal(f.store.hasManagedEffect(f.operationId, 'initial-turn'), true);
+  const { store, observe } = f.recovery();
+  await observe();
+  assertManagedWait(f, store, 'initial_turn_unavailable');
+  assert.equal(store.readManagedEffect(f.operationId, 'initial-turn'), null);
+  assert.equal(store.get('operation', f.operationId).effectBoundary, 'crossed');
+  await observe();
+  assertManagedWait(f, store, 'initial_turn_unavailable');
+  assert.equal(f.nativeCalls.filter(x => x.method === 'turn/start').length, 1);
+});
+
+test('coordinator release recovers a journaled initial-turn acknowledgement across a restart', async t => {
+  const f = await setupManagedRecovery(t, 'bridge-loss');
+  const { store, observe } = f.recovery();
+  assert.equal(store.readManagedEffect(f.operationId, 'initial-turn'), null);
+  await observe();
+  assert.deepEqual(store.readManagedEffect(f.operationId, 'initial-turn'), { turn: { id: 'initial', status: 'completed' } });
+  assert.equal(store.get('run', f.run.id).state, 'active');
+  assert.equal(store.schedulingStatus(f.run.id).reserved, true);
+  assert.equal(f.nativeCalls.filter(x => x.method === 'turn/start').length, 1);
+});
+
+test('coordinator release closes a previously blocked PR observation and releases a slot', async t => {
+  const load = loadCoordinatorFile;
   const { reconcileManagedPullRequests } = await load('packages/operations/runtime.ts');
   const { GitHubRest } = await load('packages/operations/github.ts');
   const { CleanupStore } = await load('packages/storage-sqlite/cleanup.ts');

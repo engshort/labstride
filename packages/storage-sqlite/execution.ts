@@ -4,7 +4,7 @@ import { PolicyStore } from './policy.ts';
 import { fenceRecovery } from './recovery.ts';
 import { controlContext } from './scheduling.ts';
 import { validated } from './validation.ts';
-import { LifecycleError } from '../core/lifecycle.ts';
+import { LifecycleError, managedWaitReason } from '../core/lifecycle.ts';
 import { safeResult } from '../core/diagnostics.ts';
 import type { AutomationContext } from '../../contracts/generated/automation-context.ts';
 import type { RunControl } from '../../contracts/generated/run-control.ts';
@@ -410,9 +410,10 @@ export class ExecutionStore extends PolicyStore implements InboxStore {
       budget: { repairs: Number(row?.repairs ?? 0), maxRepairs: Number(row?.max_repairs ?? 3), unattendedMs: Number(row?.unattended_ms ?? 86400000), anchor: row?.budget_anchor as string | null ?? null },
       queueReason: row?.cancel_requested ? 'cancel_requested' : row?.operator_paused ? 'operator_pause' :
         row?.human_hold ? 'human_takeover' : row?.budget_hold ? String(row.budget_hold) :
-        this.issuePeers(run).length ? 'issue_conflict' :
-        this.db.prepare("SELECT 1 FROM operations WHERE run_id=? AND state='outcome_unknown'").get(runId) ? 'outcome_unknown' :
-        scheduling.admittedAt === null ? (scheduling.usage.activeRuns >= scheduling.policy.activeRuns ? 'global_capacity' : 'awaiting_admission') : null,
+        managedWaitReason(run) ?? (
+          this.issuePeers(run).length ? 'issue_conflict' :
+          this.db.prepare("SELECT 1 FROM operations WHERE run_id=? AND state='outcome_unknown'").get(runId) ? 'outcome_unknown' :
+          scheduling.admittedAt === null ? (scheduling.usage.activeRuns >= scheduling.policy.activeRuns ? 'global_capacity' : 'awaiting_admission') : null),
       operations: this.db.prepare('SELECT id FROM operations WHERE run_id=? ORDER BY rowid').all(runId).map(item => {
         const operation = this.get('operation', String(item.id));
         return { operationId: operation.id, state: operation.state, effectBoundary: operation.effectBoundary, handle: this.operationHandle(operation.id), delivery: this.db.prepare('SELECT 1 FROM deliveries WHERE operation_id=?').get(operation.id) ? this.delivery(`operation:${operation.id}`) : null };

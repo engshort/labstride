@@ -10,16 +10,23 @@ import { readProtected, directoryIdentity, sameIdentity } from '../target-helper
 import { validated } from '../storage-sqlite/validation.ts';
 import type { ManagedCodingResultV1 } from '../../contracts/generated/managed-result.ts';
 import { digest } from '../configuration/json.ts';
-import { ReportJournal } from './report-journal.ts';
+import { ReportJournal, initialTurnReceipt, type InitialTurnReceipt } from './report-journal.ts';
+import type { ManagedCleanupObservationV1 } from '../../contracts/generated/managed-cleanup-observation.ts';
 import { assertSeparate } from '../storage-sqlite/paths.ts';
 import { existingCheckout, type ExistingCheckoutPolicy } from './existing-checkout.ts';
 
 const maxWire = 24 * 1024 * 1024;
 export interface BridgeBinding { runId: string; workspaceId: string; path: string; receiptDigest: string; workingPath?: string }
 export interface BridgeRequest { schemaVersion: '1.0'; method: 'catalog' | 'start' | 'turn' | 'observe' | 'bundle' | 'interrupt' | 'cleanup-observe' |
-  'checkout-probe' | 'checkout-prepare' | 'checkout-inspect' | 'name' | 'merge-observe';
+  'checkout-probe' | 'checkout-prepare' | 'checkout-inspect' | 'name' | 'merge-observe' | 'recover-observe';
   binding?: BridgeBinding; sessionId?: string; parameters?: Record<string, unknown> }
 export interface BridgePort { call(request: BridgeRequest): Promise<any> }
+export interface ManagedRecoveryObservation {
+  observation: ManagedCleanupObservationV1;
+  missing: boolean;
+  initialTurn: InitialTurnReceipt | null;
+  report: ManagedCodingResultV1 | null;
+}
 export class BridgeClient implements BridgePort {
   readonly socket: string;
   constructor(socket: string) { this.socket = socket; }
@@ -124,8 +131,8 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
         (thread.historyMode !== 'legacy' && !(allowPaginated && thread.historyMode === 'paginated'))) throw Error('identity_mismatch');
     return thread;
   }
-  async function observe(binding: BridgeBinding, sessionId: string, allowFresh = false) {
-    const thread = await readThread(binding, sessionId);
+  async function observe(binding: BridgeBinding, sessionId: string, allowFresh = false, allowPaginated = false) {
+    const thread = await readThread(binding, sessionId, allowPaginated);
     // Only a verified native thread may route a later report to this receipt.
     bindSession(sessionId, binding);
     let history;
@@ -167,7 +174,45 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
       const latest = await rpc.call('thread/turns/list', { threadId: sessionId, limit: 1, sortDirection: 'desc', itemsView: 'summary' });
       if (!Array.isArray(latest.data) || latest.data.length !== 1 || latest.data[0]?.id !== turn.id || latest.data[0]?.status !== 'completed') throw Error('stale_revision');
     }
-    return { sessionId, path: binding.workingPath ?? binding.path, turn, state: thread.status?.type ?? 'unknown', report };
+    const status = thread.status?.type;
+    const state = allowPaginated && status === 'notLoaded' && turn?.status === 'completed' ? 'idle' : status ?? 'unknown';
+    return { sessionId, path: binding.workingPath ?? binding.path, turn, state, report };
+  }
+  async function recoveryObservation(binding: BridgeBinding, sessionId: string, requestDigest: string): Promise<ManagedRecoveryObservation> {
+    const turnRequest = { threadId: sessionId, limit: 1, sortDirection: 'desc', itemsView: 'summary' };
+    const notLoaded = (error: any) => error?.rpcError?.code === -32600 && error.rpcError.message === `thread not loaded: ${sessionId}`;
+    const read = async () => {
+      let thread;
+      try { thread = await readThread(binding, sessionId, true); }
+      catch (error) {
+        if (!notLoaded(error)) throw error;
+        try { await rpc.call('thread/turns/list', turnRequest); }
+        catch (failure) {
+          if (notLoaded(failure)) return { state: 'unknown' as const, turn: null, missing: true };
+          throw failure;
+        }
+        throw Error('stale_revision');
+      }
+      const history = await rpc.call('thread/turns/list', turnRequest);
+      if (!Array.isArray(history.data) || history.data.length > 1) throw Error('history_unavailable');
+      const turn = history.data[0] ? initialTurnReceipt(history.data[0]) : null;
+      const status = thread.status?.type, terminal = turn && turn.status !== 'inProgress';
+      const idle = (status === 'idle' && (!turn || terminal)) || (status === 'notLoaded' && terminal);
+      return { state: idle ? 'idle' as const : status === 'active' ? 'active' as const : 'unknown' as const, turn, missing: false };
+    };
+    const first = await read(), observed = await read();
+    if (digest(first) !== digest(observed)) throw Error('stale_revision');
+    if (!observed.missing) bindSession(sessionId, binding);
+    const { turn, state, missing } = observed;
+    return {
+      observation: validated('managed-cleanup-observation', {
+        schemaVersion: '1.0', runId: binding.runId, workspaceId: binding.workspaceId, sessionId, path: binding.workingPath ?? binding.path,
+        state, lastTurnId: turn?.id ?? null, observedAt: new Date().toISOString(),
+      }),
+      missing,
+      initialTurn: reports.readInitialTurn(binding, sessionId, requestDigest),
+      report: state === 'idle' && turn?.status === 'completed' ? reports.read(binding, sessionId, turn.id) : null,
+    };
   }
   return {
     async call(request: BridgeRequest): Promise<any> {
@@ -189,7 +234,7 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
         if (!checkout) throw Error('configuration_invalid');
         return request.method === 'checkout-prepare' ? checkout.prepare(receipt, binding.path) : checkout.inspect(receipt);
       }
-      const cwd = request.method === 'merge-observe' && binding.workingPath
+      const cwd = (request.method === 'merge-observe' || request.method === 'recover-observe') && binding.workingPath
         ? binding.workingPath : checkout?.active(receipt) ?? binding.path;
       if (request.method === 'bundle') {
         if (typeof parameters.sha !== 'string' || !/^[a-f0-9]{40}$/.test(parameters.sha)) throw Error('validation_failed');
@@ -217,6 +262,12 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
       const sessionId = request.sessionId;
       if (!sessionId || !/^[a-z0-9-]{1,128}$/i.test(sessionId)) throw Error('identity_mismatch');
       if (checkout) reports.verifyCheckoutSession(binding, sessionId);
+      if (request.method === 'recover-observe') {
+        const requestDigest = parameters.requestDigest;
+        if (Object.keys(parameters).length !== 1 || typeof requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(requestDigest))
+          throw Error('validation_failed');
+        return recoveryObservation(binding, sessionId, requestDigest);
+      }
       if (request.method === 'name') {
         if (Object.keys(parameters).length || !receipt.source.issue) throw Error('validation_failed');
         const name = issueThreadName(receipt.source.repository, receipt.source.issue);
@@ -243,7 +294,7 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
         return validated('managed-cleanup-observation',{schemaVersion:'1.0',runId:binding.runId,workspaceId:binding.workspaceId,sessionId,path:cwd,...second,observedAt:new Date().toISOString()});
       }
       if (!['observe', 'interrupt', 'turn'].includes(request.method)) throw Error('validation_failed');
-      const before = await observe(binding, sessionId, request.method === 'turn' && parameters.expectedTurnId === null);
+      const before = await observe(binding, sessionId, request.method === 'turn' && parameters.expectedTurnId === null, request.method === 'observe');
       if (request.method === 'observe') {
         // Metadata-only reattachment preserves the app's current settings.
         await rpc.call('thread/resume', { threadId: sessionId, excludeTurns: true });
@@ -260,8 +311,9 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
       fresh.delete(sessionId);
       const result = await rpc.call('turn/start', { threadId: sessionId, input: [{ type: 'text', text: parameters.prompt }],
         collaborationMode: { mode: parameters.mode, settings: { model: parameters.model, reasoning_effort: parameters.reasoning, developer_instructions: null } } });
-      if (!result.turn?.id) throw Error('outcome_unknown');
-      return { turn: { id: result.turn.id, status: result.turn.status } };
+      const turn = initialTurnReceipt(result.turn);
+      reports.recordInitialTurn(binding, sessionId, digest(request), turn);
+      return { turn };
     },
     close() { rpc.close(); reports.close(); },
   };

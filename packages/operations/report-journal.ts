@@ -7,6 +7,15 @@ import { validated } from '../storage-sqlite/validation.ts';
 import type { ManagedCodingResultV1 } from '../../contracts/generated/managed-result.ts';
 import type { BridgeBinding } from './bridge.ts';
 
+export interface InitialTurnReceipt { id: string; status: string }
+
+export function initialTurnReceipt(value: unknown): InitialTurnReceipt {
+  const turn = value as InitialTurnReceipt | null;
+  if (!turn || typeof turn.id !== 'string' || !/^[a-z0-9_.:-]{1,256}$/i.test(turn.id) ||
+      !['inProgress', 'completed', 'interrupted', 'failed'].includes(turn.status)) throw Error('outcome_unknown');
+  return { id: turn.id, status: turn.status };
+}
+
 /** Untrusted native result data, committed before the tool acknowledgement. */
 export class ReportJournal {
   private db: DatabaseSync;
@@ -35,6 +44,10 @@ export class ReportJournal {
       db.exec(`CREATE TABLE IF NOT EXISTS checkout_sessions (
         session_id TEXT PRIMARY KEY, binding TEXT NOT NULL UNIQUE
       )`);
+      db.exec(`CREATE TABLE IF NOT EXISTS initial_turns (
+        binding TEXT NOT NULL, session_id TEXT NOT NULL, request_digest TEXT NOT NULL,
+        payload TEXT NOT NULL CHECK(json_valid(payload)), PRIMARY KEY(binding,session_id)
+      )`);
       return db;
     } catch (error) { db.close(); throw error; }
   }
@@ -45,6 +58,18 @@ export class ReportJournal {
   verifyCheckoutSession(binding: BridgeBinding, sessionId: string): void {
     const row = this.db.prepare('SELECT binding FROM checkout_sessions WHERE session_id=?').get(sessionId);
     if (row?.binding !== digest(binding)) throw Error('identity_mismatch');
+  }
+  recordInitialTurn(binding: BridgeBinding, sessionId: string, requestDigest: string, turn: InitialTurnReceipt): void {
+    const key = digest(binding), payload = canonical(initialTurnReceipt(turn));
+    this.db.prepare('INSERT OR IGNORE INTO initial_turns VALUES (?,?,?,?)').run(key, sessionId, requestDigest, payload);
+    if (canonical(this.readInitialTurn(binding, sessionId, requestDigest)) !== payload) throw Error('identity_conflict');
+  }
+  readInitialTurn(binding: BridgeBinding, sessionId: string, requestDigest: string): InitialTurnReceipt | null {
+    const row = this.db.prepare('SELECT request_digest,payload FROM initial_turns WHERE binding=? AND session_id=?')
+      .get(digest(binding), sessionId);
+    if (!row) return null;
+    if (row.request_digest !== requestDigest) throw Error('identity_mismatch');
+    return initialTurnReceipt(JSON.parse(String(row.payload)));
   }
   record(binding: BridgeBinding, callId: unknown, input: unknown): void {
     if (typeof callId !== 'string' || !callId || callId.length > 1024) throw Error('report_call_invalid');

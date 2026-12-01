@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { checkChange, LifecycleError } from '../core/lifecycle.ts';
+import { checkChange, LifecycleError, managedWaitReason } from '../core/lifecycle.ts';
 import type { AuditContext, AuditRecord, Change, Clock, IdentityProvider, Kind, LifecycleRecord, RecordOf, RecoverySnapshot, StateStore } from '../core/lifecycle.ts';
 import { migrate, verifySchema } from './migrations.ts';
 import { assertNoMaintenance } from './maintenance.ts';
@@ -120,8 +120,10 @@ export class SqliteStore implements StateStore {
           throw new LifecycleError('recovery_required');
       }
       for (const change of input) {
-        if (change?.record?.kind === 'run' && this.db.prepare('SELECT 1 FROM run_controls WHERE run_id=?').get(change.record.id)) {
-          const old = this.get('run', change.record.id);
+        if (change?.record?.kind === 'run') {
+          const old = this.#read('run', change.record.id);
+          if ((old ? managedWaitReason(old) : null) !== managedWaitReason(change.record)) throw new LifecycleError('recovery_required');
+          if (!old || !this.db.prepare('SELECT 1 FROM run_controls WHERE run_id=?').get(change.record.id)) continue;
           const completing = change.record.state === 'completed';
           if (old.paused !== change.record.paused || (['completed','cancelled','failed'].includes(change.record.state) &&
             this.db.prepare("SELECT id,state FROM operations WHERE run_id=? AND state NOT IN ('succeeded','failed','cancelled')").all(old.id)

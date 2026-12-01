@@ -44,6 +44,7 @@
       ],
       "implementation_pr": "https://github.com/alex-engvall/labstride/pull/48",
       "verification_evidence": [
+        "evidence/W04-W06-managed-session-recovery.md",
         "evidence/W01.2-inbox-2026-10-21.md",
         "evidence/W01.2-effects-2026-10-21.md",
         "evidence/W01.2-observations-2026-10-21.md",
@@ -121,6 +122,7 @@
       ],
       "implementation_pr": "https://github.com/alex-engvall/labstride/pull/49",
       "verification_evidence": [
+        "evidence/W04-W06-managed-session-recovery.md",
         "evidence/W01.3-capacity-2026-10-21.md",
         "evidence/W01.3-automation-2026-10-21.md"
       ],
@@ -1038,6 +1040,7 @@
       ],
       "implementation_pr": "https://github.com/engshort/labstride/pull/65",
       "verification_evidence": [
+        "evidence/W04-W06-managed-session-recovery.md",
         "evidence/W04-W06-local-self-build-2026-10-24.md",
         "evidence/W04-W06-managed-merge-recovery.md",
         "evidence/W06.3-bounded-evidence-2026-10-25.md"
@@ -1243,6 +1246,7 @@
       ],
       "implementation_pr": "https://github.com/alex-engvall/labstride/pull/52",
       "verification_evidence": [
+        "evidence/W04-W06-managed-session-recovery.md",
         "evidence/W01.4-installed-sessions-2026-10-23.md",
         "evidence/W01.4-backend-upgrade-2026-10-23.md",
         "evidence/W01.4-client-continuity-2026-10-23.md",

@@ -37,11 +37,21 @@ export interface StateStore {
 export interface Clock { now(): string }
 export interface IdentityProvider { next(): string }
 
+export const managedWait = {
+  report: 'agent_report_blocked',
+  initialTurn: 'initial_turn_unavailable',
+} as const;
+export type ManagedWait = typeof managedWait[keyof typeof managedWait];
+export function managedWaitReason(run: RecordOf<'run'>): ManagedWait | null {
+  return run.state === 'waiting_human' && (run.checkpoint === managedWait.report || run.checkpoint === managedWait.initialTurn)
+    ? run.checkpoint : null;
+}
+
 // All unlisted edges are rejected. These guards record facts; they authorize no external effect.
 const edges: Partial<Record<Kind, Record<string, readonly string[]>>> = {
   run: {
     queued: ['preparing', 'cancelled', 'failed'], preparing: ['ready', 'failed', 'cancelled', 'outcome_unknown'],
-    ready: ['active', 'failed', 'cancelled'],
+    ready: ['active', 'waiting_human', 'failed', 'cancelled'],
     active: ['waiting_human', 'waiting_ci', 'delivering', 'completed', 'failed', 'cancelled', 'outcome_unknown'],
     waiting_human: ['active', 'failed', 'cancelled', 'outcome_unknown'],
     waiting_ci: ['active', 'delivering', 'completed', 'failed', 'cancelled', 'outcome_unknown'],

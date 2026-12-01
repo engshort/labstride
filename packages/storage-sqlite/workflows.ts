@@ -3,7 +3,7 @@ import { WorkflowBrokerStore } from './workflow-broker.ts';
 import { workflowAction, workflowResource } from '../core/workflow-broker.ts';
 import { mergeAction, mergeResource } from '../core/merges.ts';
 import { enrolledMerge } from '../github-merge/bindings.ts';
-import { LifecycleError } from '../core/lifecycle.ts';
+import { LifecycleError, managedWait, managedWaitReason } from '../core/lifecycle.ts';
 import { safeReason } from '../core/diagnostics.ts';
 import type { RecordOf, AuditContext } from '../core/lifecycle.ts';
 import type { CompiledConfiguration } from '../configuration/compiler.ts';
@@ -18,9 +18,23 @@ import { validated } from './validation.ts';
 import type { ManagedCodingResultV1 } from '../../contracts/generated/managed-result.ts';
 import type { Policy, LocalPolicyAuthority } from '../core/policy.ts';
 import type { ManagedSessionStartV1 } from '../../contracts/generated/managed-session-start.ts';
+import type { ManagedRecoveryObservation } from '../operations/bridge.ts';
+import { initialTurnReceipt } from '../operations/report-journal.ts';
 
 const audit: AuditContext = { actorId: 'coordinator', reason: 'Advance original configured workflow', evidenceRefs: ['workflow:durable'] };
 export interface ManagedPullRequest { runId: string; number: number; sha: string }
+export interface ManagedRecoveryCheck {
+  runId: string;
+  runRevision: number;
+  operationId: string;
+  operationRevision: number;
+  deliveryRevision: number;
+  epoch: number;
+  requestDigest: string;
+  sessionId: string;
+  workspaceId: string;
+  path: string;
+}
 export function workspaceStart(compiled: CompiledConfiguration, steps: BoundStep[], observation: RuleObservation): StartPlan {
   const config = compiled.snapshot.configuration, step = steps[0];
   if (step.actionId !== 'labstride.workspace-create' || typeof step.inputs.target !== 'string') throw new LifecycleError('unsupported_capability');
@@ -54,12 +68,105 @@ export class WorkflowStore extends WorkflowBrokerStore {
   }
   reconcileRunObservations(runId: string, context: AuditContext, authority: LocalPolicyAuthority): void {
     this.assertOperator(authority);
-    this.get('run', runId);
+    const run = this.get('run', runId);
     this.transaction(() => {
+      const parkedOperation = managedWaitReason(run) && this.managedSession(runId)?.operationId;
       for (const row of this.db.prepare("SELECT d.id FROM deliveries d LEFT JOIN operations o ON o.id=d.operation_id LEFT JOIN projections p ON p.id=d.projection_id WHERE (o.run_id=? OR p.run_id=?) AND d.state='blocked'").all(runId, runId)) {
-        this.resumeObservation(String(row.id), context);
+        if (row.id === `operation:${parkedOperation}`)
+          this.db.prepare('UPDATE deliveries SET next_at=?,revision=revision+1 WHERE id=?').run(this.clock.now(), row.id);
+        else this.resumeObservation(String(row.id), context);
       }
       for (const row of this.db.prepare('SELECT id FROM sessions WHERE run_id=?').all(runId)) this.resumeSessionObservation(String(row.id), context);
+    });
+  }
+  managedRecoveryDue(): string[] {
+    return this.db.prepare(`SELECT s.run_id FROM managed_sessions s JOIN runs r ON r.id=s.run_id
+      JOIN run_controls c ON c.run_id=r.id
+      JOIN operations o ON o.id=s.operation_id JOIN deliveries d ON d.operation_id=o.id
+      JOIN managed_effects e ON e.operation_id=o.id AND e.name='initial-turn'
+      LEFT JOIN managed_reports report ON report.run_id=s.run_id
+      WHERE r.state IN ('ready','active','waiting_human') AND o.state IN ('running','outcome_unknown') AND d.next_at<=?
+        AND json_extract(r.payload,'$.paused')=0 AND c.operator_paused=0 AND c.cancel_requested=0 AND c.human_hold=0
+        AND NOT EXISTS (SELECT 1 FROM managed_pull_requests p WHERE p.run_id=s.run_id)
+        AND (((d.state='reconcile' OR (d.state='blocked' AND d.last_error='observation_unavailable'))
+            AND (e.response IS NULL OR json_extract(report.payload,'$.status')='blocked'))
+          OR (d.state='blocked' AND r.state='waiting_human' AND json_extract(r.payload,'$.checkpoint') IN (?,?)))
+      ORDER BY d.next_at,r.rowid LIMIT 8`).all(this.clock.now(), managedWait.report, managedWait.initialTurn).map(row => String(row.run_id));
+  }
+  beginManagedRecovery(runId: string): ManagedRecoveryCheck | null {
+    return this.transaction(() => {
+      const run = this.get('run', runId), session = this.managedSession(runId);
+      if (!session || run.paused || this.recoveryStatus().paused ||
+          !(['ready', 'active'].includes(run.state) || managedWaitReason(run))) return null;
+      const operation = this.get('operation', session.operationId);
+      const initial = this.db.prepare("SELECT request FROM managed_effects WHERE operation_id=? AND name='initial-turn'").get(operation.id);
+      const requestDigest = initial && JSON.parse(String(initial.request)).requestDigest;
+      if (typeof requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(requestDigest)) throw new LifecycleError('identity_conflict');
+      const delivery = this.delivery(`operation:${operation.id}`);
+      if (!['blocked','reconcile'].includes(delivery.state) || delivery.nextAt > this.clock.now()) return null;
+      this.db.prepare('UPDATE deliveries SET next_at=?,revision=revision+1 WHERE id=?')
+        .run(new Date(Date.parse(this.clock.now()) + 60000).toISOString(), delivery.id);
+      return { runId, runRevision: run.revision, operationId: operation.id, operationRevision: operation.revision,
+        deliveryRevision: delivery.revision + 1, epoch: this.recoveryEpoch(), requestDigest,
+        sessionId: session.sessionId, workspaceId: operation.workspaceId, path: session.path };
+    });
+  }
+  finishManagedRecovery(check: ManagedRecoveryCheck, result: ManagedRecoveryObservation): void {
+    const observation = validated('managed-cleanup-observation', result.observation);
+    if (observation.runId !== check.runId || observation.workspaceId !== check.workspaceId || observation.sessionId !== check.sessionId ||
+        observation.path !== check.path || typeof result.missing !== 'boolean' ||
+        (result.missing && (observation.state !== 'unknown' || observation.lastTurnId !== null))) throw new LifecycleError('identity_conflict');
+    const report = result.report === null ? null : validated<ManagedCodingResultV1>('managed-result', result.report);
+    if (report && (report.runId !== check.runId || report.sessionId !== check.sessionId || report.turnId !== observation.lastTurnId ||
+        observation.state !== 'idle')) throw new LifecycleError('identity_conflict');
+    const receipt = result.initialTurn === null ? null : initialTurnReceipt(result.initialTurn);
+    this.transaction(() => {
+      const run = this.get('run', check.runId), operation = this.get('operation', check.operationId);
+      const delivery = this.delivery(`operation:${operation.id}`);
+      const control = this.controlStatus(run.id), session = this.managedSession(run.id);
+      if (check.epoch !== this.recoveryEpoch() || this.recoveryStatus().paused || check.runRevision !== run.revision ||
+          check.operationRevision !== operation.revision || check.deliveryRevision !== delivery.revision ||
+          run.paused || control.cancelRequested || control.humanHold || !control.admittedAt) throw new LifecycleError('stale_revision');
+      if (session?.sessionId !== check.sessionId || session.operationId !== operation.id || session.path !== check.path ||
+          operation.runId !== run.id || operation.workspaceId !== check.workspaceId || operation.request.actionId !== 'labstride.self-build' ||
+          operation.effectBoundary !== 'crossed' || !['blocked', 'reconcile'].includes(delivery.state) ||
+          !['running','outcome_unknown'].includes(operation.state) || this.registeredPullRequest(run.id))
+        throw new LifecycleError('identity_conflict');
+      const unresolved = this.db.prepare('SELECT name,request FROM managed_effects WHERE operation_id=? AND response IS NULL').all(operation.id);
+      if (unresolved.some(effect => effect.name !== 'initial-turn')) return;
+      const saved = this.readManagedEffect(operation.id, 'initial-turn');
+      if (unresolved.length && JSON.parse(String(unresolved[0].request)).requestDigest !== check.requestDigest)
+        throw new LifecycleError('identity_conflict');
+      const evidenceRefs = [`codex:recovery:${check.sessionId}:${observation.lastTurnId ?? 'unavailable'}`];
+      if (!saved && receipt) this.finishManagedEffect(operation.id, 'initial-turn', { turn: receipt }, evidenceRefs);
+      if (report) this.saveManagedReport(report);
+      const initial = !!(saved || receipt), parked = managedWaitReason(run);
+      const reason = result.missing ? parked ?? managedWait.initialTurn
+        : !initial && observation.state === 'idle' ? managedWait.initialTurn
+        : initial && observation.state === 'idle' && this.managedReport(run.id)?.status === 'blocked' ? managedWait.report : null;
+      if (reason) {
+        if (parked !== reason) {
+          this.write([{ expectedRevision: run.revision, record: { ...run, state: 'waiting_human', checkpoint: reason,
+            revision: run.revision + 1, updatedAt: this.clock.now() } }],
+          { ...audit, reason: 'Release managed scheduling capacity during a verified session hold', evidenceRefs });
+          this.db.prepare("UPDATE deliveries SET state='blocked',last_error=?,revision=revision+1 WHERE id=?").run(reason, delivery.id);
+        }
+        this.workflowError(run.id, reason);
+        return;
+      }
+      if (!initial || observation.state === 'unknown' || control.budgetHold ||
+          (parked === managedWait.report && report?.status !== 'ready') ||
+          (parked && !this.hasManagedResumeCapacity(run.id))) return;
+      this.refreshAutomation(run.id);
+      if (this.controlStatus(run.id).budgetHold) return;
+      if (parked || run.state === 'ready') {
+        this.write([{ expectedRevision: run.revision, record: { ...run, state: 'active', checkpoint: null,
+          revision: run.revision + 1, updatedAt: this.clock.now() } }],
+        { ...audit, reason: 'Resume the original managed session after verified observation', evidenceRefs });
+      }
+      if (delivery.state === 'blocked') this.resumeObservation(delivery.id, { ...audit, evidenceRefs });
+      else this.db.prepare('UPDATE deliveries SET next_at=? WHERE id=?').run(this.clock.now(), delivery.id);
+      this.clearWorkflowDiagnostic(run.id);
     });
   }
   managedSessionStart(operationId: string): ManagedSessionStartV1 | null {
