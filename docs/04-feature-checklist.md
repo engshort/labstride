@@ -257,8 +257,9 @@ Specification: [09-github-and-workflow-contract.md](09-github-and-workflow-contr
 
 - Missing/pending/failed required checks block merge; a new head invalidates earlier green evidence.
 - Managed PR updates preserve the published head and distinguish workflow changes inherited from the verified base from changes introduced by the report.
+- The packaged coordinator can recover a verified merged PR after blocked observation and release its reservation from a durable terminal receipt.
 
-Verification evidence: evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-native-history-2026-10-24.md, evidence/W04-W06-report-journal-2026-10-24.md, evidence/W04-W06-shallow-publication-2026-10-24.md, evidence/W04-W06-bounded-report-observation-2026-10-24.md, evidence/W04-publication-branch-2026-11-27.md, evidence/W04.3-merge-gate-2026-10-24.md
+Verification evidence: evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-native-history-2026-10-24.md, evidence/W04-W06-report-journal-2026-10-24.md, evidence/W04-W06-shallow-publication-2026-10-24.md, evidence/W04-W06-bounded-report-observation-2026-10-24.md, evidence/W04-publication-branch-2026-11-27.md, evidence/W04-W06-managed-merge-recovery.md, evidence/W04.3-merge-gate-2026-10-24.md
 
 Implementation issue: [#26](https://github.com/alex-engvall/labstride/issues/26).
 
@@ -612,7 +613,7 @@ Specification: [11-security-and-trust.md](11-security-and-trust.md).
 - Logs/metrics contain IDs and safe reasons but no credentials, issue bodies or transcripts by default.
 - Publish bounded relevant progress summaries through the coordinator instead of mirroring every tool call or full session transcripts into GitHub.
 
-Verification evidence: evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W06.3-bounded-evidence-2026-10-25.md
+Verification evidence: evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-managed-merge-recovery.md, evidence/W06.3-bounded-evidence-2026-10-25.md
 
 Implementation issue: [#32](https://github.com/alex-engvall/labstride/issues/32).
 

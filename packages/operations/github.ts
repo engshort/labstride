@@ -41,6 +41,15 @@ export class GitHubRest {
   }
   async request(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<any> {
     if (!/^\/(repos\/|installation\/repositories)/.test(path) || path.includes('..') || /[\r\n#]/.test(path)) throw new GitHubError('invalid_configuration');
+    return this.#request(method, path, body);
+  }
+  async compareCommits(repository: string, base: string, head: string): Promise<any> {
+    if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i.test(repository) || repository.includes('..') || repository.endsWith('/.') ||
+        ![base, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw new GitHubError('invalid_configuration');
+    // The ancestry metadata is available on later pages, without the changed-file patches on page one.
+    return this.#request('GET', `/repos/${repository}/compare/${base}...${head}?per_page=1&page=2`);
+  }
+  async #request(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<any> {
     let response: Response;
     try {
       response = await this.transport(`https://api.github.com${path}`, { method, redirect: 'error', signal: AbortSignal.timeout(15000),

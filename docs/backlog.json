@@ -427,7 +427,8 @@
       "spec": "09-github-and-workflow-contract.md",
       "acceptance_criteria": [
         "Missing/pending/failed required checks block merge; a new head invalidates earlier green evidence.",
-        "Managed PR updates preserve the published head and distinguish workflow changes inherited from the verified base from changes introduced by the report."
+        "Managed PR updates preserve the published head and distinguish workflow changes inherited from the verified base from changes introduced by the report.",
+        "The packaged coordinator can recover a verified merged PR after blocked observation and release its reservation from a durable terminal receipt."
       ],
       "implementation_pr": "https://github.com/engshort/labstride/pull/65",
       "verification_evidence": [
@@ -437,6 +438,7 @@
         "evidence/W04-W06-shallow-publication-2026-10-24.md",
         "evidence/W04-W06-bounded-report-observation-2026-10-24.md",
         "evidence/W04-publication-branch-2026-11-27.md",
+        "evidence/W04-W06-managed-merge-recovery.md",
         "evidence/W04.3-merge-gate-2026-10-24.md"
       ],
       "github_issue": 26,
@@ -1037,6 +1039,7 @@
       "implementation_pr": "https://github.com/engshort/labstride/pull/65",
       "verification_evidence": [
         "evidence/W04-W06-local-self-build-2026-10-24.md",
+        "evidence/W04-W06-managed-merge-recovery.md",
         "evidence/W06.3-bounded-evidence-2026-10-25.md"
       ],
       "github_issue": 32,

@@ -17,7 +17,7 @@ import { existingCheckout, type ExistingCheckoutPolicy } from './existing-checko
 const maxWire = 24 * 1024 * 1024;
 export interface BridgeBinding { runId: string; workspaceId: string; path: string; receiptDigest: string; workingPath?: string }
 export interface BridgeRequest { schemaVersion: '1.0'; method: 'catalog' | 'start' | 'turn' | 'observe' | 'bundle' | 'interrupt' | 'cleanup-observe' |
-  'checkout-probe' | 'checkout-prepare' | 'checkout-inspect' | 'name';
+  'checkout-probe' | 'checkout-prepare' | 'checkout-inspect' | 'name' | 'merge-observe';
   binding?: BridgeBinding; sessionId?: string; parameters?: Record<string, unknown> }
 export interface BridgePort { call(request: BridgeRequest): Promise<any> }
 export class BridgeClient implements BridgePort {
@@ -118,9 +118,10 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
     if (existing && digest(existing) !== digest(binding)) throw Error('identity_mismatch');
     bindings.set(sessionId, binding);
   }
-  async function readThread(binding: BridgeBinding, sessionId: string) {
+  async function readThread(binding: BridgeBinding, sessionId: string, allowPaginated = false) {
     const { thread } = await rpc.call('thread/read', { threadId: sessionId, includeTurns: false });
-    if (thread?.id !== sessionId || thread.cwd !== (binding.workingPath ?? binding.path) || thread.source?.subAgent || thread.historyMode !== 'legacy') throw Error('identity_mismatch');
+    if (thread?.id !== sessionId || thread.cwd !== (binding.workingPath ?? binding.path) || thread.source?.subAgent ||
+        (thread.historyMode !== 'legacy' && !(allowPaginated && thread.historyMode === 'paginated'))) throw Error('identity_mismatch');
     return thread;
   }
   async function observe(binding: BridgeBinding, sessionId: string, allowFresh = false) {
@@ -188,7 +189,8 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
         if (!checkout) throw Error('configuration_invalid');
         return request.method === 'checkout-prepare' ? checkout.prepare(receipt, binding.path) : checkout.inspect(receipt);
       }
-      const cwd = checkout?.active(receipt) ?? binding.path;
+      const cwd = request.method === 'merge-observe' && binding.workingPath
+        ? binding.workingPath : checkout?.active(receipt) ?? binding.path;
       if (request.method === 'bundle') {
         if (typeof parameters.sha !== 'string' || !/^[a-f0-9]{40}$/.test(parameters.sha)) throw Error('validation_failed');
         if (codingGit(cwd, ['rev-parse', 'HEAD']) !== parameters.sha || codingGit(cwd, ['symbolic-ref', '--short', 'HEAD']) !== receipt.branch ||
@@ -224,14 +226,17 @@ export function createCodexBridge(policy: BridgePolicy, rpc: any = new UnixRpc(p
         if ((await readThread(binding, sessionId)).name !== name) throw Error('outcome_unknown');
         return { status: 'named' };
       }
-      if (request.method === 'cleanup-observe') {
+      if (request.method === 'cleanup-observe' || request.method === 'merge-observe') {
         // Read metadata only. No resume, report recovery, turn or interrupt.
+        const merge = request.method === 'merge-observe';
         const read = async () => {
-          const thread = await readThread(binding, sessionId);
+          const thread = await readThread(binding, sessionId, merge);
           const history = await rpc.call('thread/turns/list',{threadId:sessionId,limit:1,sortDirection:'desc',itemsView:'summary'});
           if(!Array.isArray(history.data)||history.data.length>1)throw Error('history_unavailable');
-          const turn=history.data[0];
-          return {state:thread.status?.type==='idle' && (!turn || ['completed','interrupted','failed'].includes(turn.status))?'idle':thread.status?.type==='active'?'active':'unknown',lastTurnId:turn?.id??null};
+          const turn = history.data[0], status = thread.status?.type;
+          const terminal = !!turn && ['completed', 'interrupted', 'failed'].includes(turn.status);
+          const idle = (status === 'idle' && (!turn || terminal)) || (merge && status === 'notLoaded' && terminal);
+          return { state: idle ? 'idle' : status === 'active' ? 'active' : 'unknown', lastTurnId: turn?.id ?? null };
         };
         const first=await read(), second=await read();
         if(digest(first)!==digest(second))throw Error('stale_revision');
