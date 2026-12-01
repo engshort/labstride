@@ -27,7 +27,7 @@ Specification: [06-architecture.md](06-architecture.md).
 
 - Crash tests prove effects are never initiated before their intent is durable.
 
-Verification evidence: evidence/W01.2-inbox-2026-10-21.md, evidence/W01.2-effects-2026-10-21.md, evidence/W01.2-observations-2026-10-21.md, evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-shallow-publication-2026-10-24.md
+Verification evidence: evidence/W04-W06-managed-session-recovery.md, evidence/W01.2-inbox-2026-10-21.md, evidence/W01.2-effects-2026-10-21.md, evidence/W01.2-observations-2026-10-21.md, evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-shallow-publication-2026-10-24.md
 
 Implementation issue: [#15](https://github.com/alex-engvall/labstride/issues/15).
 
@@ -70,7 +70,7 @@ Specification: [07-lifecycle-and-recovery.md](07-lifecycle-and-recovery.md).
 
 - Two issues run independently within configured limits; a second active run for the same issue is rejected or queued.
 
-Verification evidence: evidence/W01.3-capacity-2026-10-21.md, evidence/W01.3-automation-2026-10-21.md
+Verification evidence: evidence/W04-W06-managed-session-recovery.md, evidence/W01.3-capacity-2026-10-21.md, evidence/W01.3-automation-2026-10-21.md
 
 Implementation issue: [#16](https://github.com/alex-engvall/labstride/issues/16).
 
@@ -613,7 +613,7 @@ Specification: [11-security-and-trust.md](11-security-and-trust.md).
 - Logs/metrics contain IDs and safe reasons but no credentials, issue bodies or transcripts by default.
 - Publish bounded relevant progress summaries through the coordinator instead of mirroring every tool call or full session transcripts into GitHub.
 
-Verification evidence: evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-managed-merge-recovery.md, evidence/W06.3-bounded-evidence-2026-10-25.md
+Verification evidence: evidence/W04-W06-managed-session-recovery.md, evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-managed-merge-recovery.md, evidence/W06.3-bounded-evidence-2026-10-25.md
 
 Implementation issue: [#32](https://github.com/alex-engvall/labstride/issues/32).
 
@@ -743,6 +743,6 @@ Specification: [22-api-and-schema-reference.md](22-api-and-schema-reference.md).
 - Optional hooks are correlated, deduplicated observations with backend reconciliation when missing; the existing interactive client resumes the same enrolled session, not a substituted daemon.
 - Managed Codex startup sends the configured model and reasoning effort only when the enrolled backend advertises that combination.
 
-Verification evidence: evidence/W01.4-installed-sessions-2026-10-23.md, evidence/W01.4-backend-upgrade-2026-10-23.md, evidence/W01.4-client-continuity-2026-10-23.md, evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-native-history-2026-10-24.md, evidence/W04-W06-report-journal-2026-10-24.md, evidence/W04-W06-bounded-report-observation-2026-10-24.md, evidence/W04-W06-named-local-installations-2026-11-26.md
+Verification evidence: evidence/W04-W06-managed-session-recovery.md, evidence/W01.4-installed-sessions-2026-10-23.md, evidence/W01.4-backend-upgrade-2026-10-23.md, evidence/W01.4-client-continuity-2026-10-23.md, evidence/W04-W06-local-self-build-2026-10-24.md, evidence/W04-W06-native-history-2026-10-24.md, evidence/W04-W06-report-journal-2026-10-24.md, evidence/W04-W06-bounded-report-observation-2026-10-24.md, evidence/W04-W06-named-local-installations-2026-11-26.md
 
 Implementation issue: [#17](https://github.com/alex-engvall/labstride/issues/17).

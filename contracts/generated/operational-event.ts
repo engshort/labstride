@@ -1,6 +1,7 @@
 /* Generated from schemas/*.schema.json. Run npm run generate:types; do not edit. */
 
 export type Code =
+  | "agent_report_blocked"
   | "agent_default_invalid"
   | "agent_default_unsupported"
   | "artifact_unavailable"
@@ -31,6 +32,7 @@ export type Code =
   | "human_takeover"
   | "identity_conflict"
   | "identity_mismatch"
+  | "initial_turn_unavailable"
   | "installation_binding_invalid"
   | "integrity_mismatch"
   | "invalid_configuration"

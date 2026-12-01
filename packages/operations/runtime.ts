@@ -20,8 +20,10 @@ import { GitHubMergeProvider } from '../provider-github/merges.ts';
 import { readStatus } from './inspection.ts';
 import { assertNoMaintenance } from '../storage-sqlite/maintenance.ts';
 import { reconcileManagedPullRequests } from './managed-merge.ts';
+import { reconcileManagedSessions } from './managed-recovery.ts';
 
 export { reconcileManagedPullRequests } from './managed-merge.ts';
+export { reconcileManagedSessions } from './managed-recovery.ts';
 
 export { loadInstallation, installationShape, installationDependencies, verifyRootMapping } from './installation.ts';
 import { isPublic, installationHost } from './installation.ts';
@@ -82,13 +84,16 @@ export async function openOperationalRuntime(spec: Installation, options: Parame
     dependencies: { policyAuthority: authority, localWorkspaceRoots: isPublic(spec) ? [] : [spec.sourceRoot] } });
   try { await execution.ready; } catch (error) { await execution.close(); throw error; }
   const store = execution.store;
-  const mergeBridge = isPublic(spec) ? null : new BridgeClient(spec.agent.bridgeSocket);
+  const bridge = isPublic(spec) ? null : new BridgeClient(spec.agent.bridgeSocket);
   return { ...execution, authority,
     async tick() {
-      if (mode === 'normal') store.advanceWorkflows(installationHost(spec));
+      if (mode === 'normal') {
+        if (bridge && !isPublic(spec)) await reconcileManagedSessions(store, spec.sourceRoot, bridge);
+        store.advanceWorkflows(installationHost(spec));
+      }
       await execution.tick(); await execution.drain();
-      if (mode === 'normal' && mergeBridge && !isPublic(spec)) {
-        await reconcileManagedPullRequests(store, spec, checked.rest, mergeBridge, async runId => {
+      if (mode === 'normal' && bridge && !isPublic(spec)) {
+        await reconcileManagedPullRequests(store, spec, checked.rest, bridge, async runId => {
           const config = store.runConfiguration(runId);
           if (!config) return;
           const run = store.get('run', runId), issue = store.get('request', run.requestId).issueId;

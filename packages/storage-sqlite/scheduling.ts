@@ -1,9 +1,12 @@
 import { canonicalPath } from './paths.ts';
 import { SqliteStore } from './store.ts';
 import { validated } from './validation.ts';
-import { LifecycleError } from '../core/lifecycle.ts';
+import { LifecycleError, managedWait, managedWaitReason } from '../core/lifecycle.ts';
 import type { AuditContext, RecordOf } from '../core/lifecycle.ts';
 import type { SchedulingPolicy } from '../../contracts/generated/scheduling-policy.ts';
+
+const waitingForManagedInput = `r.state='waiting_human' AND COALESCE(json_extract(r.payload,'$.checkpoint'),'')
+  IN ('${managedWait.report}','${managedWait.initialTurn}')`;
 
 export function controlContext(context: AuditContext): AuditContext {
   if (!context || typeof context !== 'object' || Object.keys(context).some(k => !['actorId','reason','evidenceRefs'].includes(k)) ||
@@ -35,6 +38,29 @@ export class SchedulingStore extends SqliteStore {
   protected liveRun(run: RecordOf<'run'>): boolean {
     return !['completed','failed','cancelled'].includes(run.state) || this.unresolved(run.id, run.state === 'completed');
   }
+  private occupiedAdmissions(): number {
+    return this.db.prepare(`SELECT a.run_id FROM run_admissions a JOIN runs r ON r.id=a.run_id
+      WHERE a.admitted_at IS NOT NULL AND NOT (${waitingForManagedInput})`).all()
+      .filter(row => this.liveRun(this.get('run', String(row.run_id)))).length;
+  }
+  private occupiedClass(capacityClass: 'development' | 'ciReview'): number {
+    // The conflicting delivery and resource claim remain durable during a
+    // managed wait. Only the scheduler's class slot can be parked.
+    return Number(this.db.prepare(`SELECT count(*) AS n FROM operation_scheduling s
+      JOIN operations o ON o.id=s.operation_id JOIN runs r ON r.id=o.run_id
+      WHERE s.capacity_class=? AND (EXISTS
+        (SELECT 1 FROM deliveries d WHERE d.operation_id=s.operation_id AND d.state='conflict') OR
+        (NOT (${waitingForManagedInput}) AND EXISTS (SELECT 1 FROM claims c WHERE c.operation_id=s.operation_id AND c.active=1)))`)
+      .get(capacityClass)!.n);
+  }
+  protected hasManagedResumeCapacity(runId: string): boolean {
+    const policy = this.schedulingPolicy();
+    const entry = this.db.prepare(`SELECT s.capacity_class FROM operation_scheduling s JOIN operations o ON o.id=s.operation_id
+      JOIN claims c ON c.operation_id=o.id AND c.active=1 WHERE o.run_id=?`).all(runId);
+    if (entry.length !== 1 || this.issuePeers(this.get('run', runId)).length) return false;
+    const capacityClass = entry[0].capacity_class as 'development' | 'ciReview';
+    return this.occupiedAdmissions() < policy.activeRuns && this.occupiedClass(capacityClass) < policy[capacityClass];
+  }
   protected issuePeers(run: RecordOf<'run'>, request = this.get('request', run.requestId)): RecordOf<'run'>[] {
     return this.db.prepare(`SELECT r.id FROM runs r JOIN requests q ON q.id=r.request_id
       WHERE q.provider_id=? AND q.issue_id=? AND json_extract(r.payload,'$.repositoryId')=? AND r.id!=?`)
@@ -59,8 +85,7 @@ export class SchedulingStore extends SqliteStore {
     const policy = this.schedulingPolicy();
     const admission = this.db.prepare('SELECT admitted_at FROM run_admissions WHERE run_id=?').get(run.id);
     if (!admission) throw new LifecycleError('effect_blocked'); // legacy unbound records acquire no execution permission
-    let occupied = this.db.prepare('SELECT run_id FROM run_admissions WHERE admitted_at IS NOT NULL').all()
-      .filter(row => this.liveRun(this.get('run', String(row.run_id)))).length;
+    let occupied = this.occupiedAdmissions();
     for (const queued of this.db.prepare(`SELECT a.run_id FROM run_admissions a JOIN runs r ON r.id=a.run_id
       WHERE a.admitted_at IS NULL ORDER BY r.rowid`).all()) {
       if (occupied >= policy.activeRuns) break;
@@ -78,20 +103,16 @@ export class SchedulingStore extends SqliteStore {
     const entry = this.db.prepare('SELECT capacity_class FROM operation_scheduling WHERE operation_id=?').get(op.id);
     if (!entry) throw new LifecycleError('effect_blocked');
     const capacityClass = entry.capacity_class as 'development' | 'ciReview';
-    const count = this.db.prepare(`SELECT count(*) AS n FROM operation_scheduling s WHERE s.capacity_class=? AND (EXISTS
-      (SELECT 1 FROM claims c WHERE c.operation_id=s.operation_id AND c.active=1) OR EXISTS
-      (SELECT 1 FROM deliveries d WHERE d.operation_id=s.operation_id AND d.state='conflict'))`).get(capacityClass)!.n as number;
-    if (count >= policy[capacityClass]) throw new LifecycleError('capacity_wait');
+    if (this.occupiedClass(capacityClass) >= policy[capacityClass]) throw new LifecycleError('capacity_wait');
   }
   schedulingStatus(runId: string) {
     const run = this.get('run', runId);
     const admission = this.db.prepare('SELECT admitted_at FROM run_admissions WHERE run_id=?').get(runId);
+    const parked = managedWaitReason(run) !== null;
     return { schemaVersion: '1.0' as const, runId, admittedAt: admission?.admitted_at as string | null ?? null,
-      reserved: !!admission?.admitted_at && this.liveRun(run), issueConflict: this.issuePeers(run).length > 0,
+      reserved: !!admission?.admitted_at && this.liveRun(run) && !parked, issueConflict: this.issuePeers(run).length > 0,
       policy: this.schedulingPolicy(), usage: {
-        activeRuns: this.db.prepare('SELECT run_id FROM run_admissions WHERE admitted_at IS NOT NULL').all().filter(row => this.liveRun(this.get('run', String(row.run_id)))).length,
-        development: Number(this.db.prepare("SELECT count(*) AS n FROM operation_scheduling s WHERE s.capacity_class='development' AND (EXISTS (SELECT 1 FROM claims c WHERE c.operation_id=s.operation_id AND c.active=1) OR EXISTS (SELECT 1 FROM deliveries d WHERE d.operation_id=s.operation_id AND d.state='conflict'))").get()!.n),
-        ciReview: Number(this.db.prepare("SELECT count(*) AS n FROM operation_scheduling s WHERE s.capacity_class='ciReview' AND (EXISTS (SELECT 1 FROM claims c WHERE c.operation_id=s.operation_id AND c.active=1) OR EXISTS (SELECT 1 FROM deliveries d WHERE d.operation_id=s.operation_id AND d.state='conflict'))").get()!.n),
+        activeRuns: this.occupiedAdmissions(), development: this.occupiedClass('development'), ciReview: this.occupiedClass('ciReview'),
       }, activeOperations: this.db.prepare('SELECT c.operation_id FROM claims c JOIN operations o ON o.id=c.operation_id WHERE o.run_id=? AND c.active=1').all(runId).map(row => String(row.operation_id)) };
   }
 }
